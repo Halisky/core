@@ -14,7 +14,7 @@
 //! - `cloudevents`: a CloudEvents 1.0 JSON envelope (or batch array).
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
@@ -88,13 +88,6 @@ impl TemplateCache {
     }
 }
 
-/// Process-wide fallback cache for callers that do not thread a
-/// [`TemplateCache`] through (e.g. ad-hoc rendering).
-fn fallback_cache() -> &'static TemplateCache {
-    static CACHE: OnceLock<TemplateCache> = OnceLock::new();
-    CACHE.get_or_init(TemplateCache::new)
-}
-
 /// Renders the request body for `format`. `routing_key` is required for
 /// PagerDuty and ignored otherwise.
 pub fn render_body(
@@ -130,7 +123,17 @@ pub fn render_body_with_content_type(
         let template =
             template.ok_or_else(|| anyhow!("template destinations need a template"))?;
         let content_type = content_type.unwrap_or(DEFAULT_CONTENT_TYPE);
-        let cache = cache.unwrap_or_else(|| fallback_cache());
+        // A caller that owns a config generation should pass its cache. The
+        // compatibility API has a short-lived cache, so edited templates can
+        // never accumulate in process-wide state across reloads.
+        let owned_cache;
+        let cache = match cache {
+            Some(cache) => cache,
+            None => {
+                owned_cache = TemplateCache::new();
+                &owned_cache
+            }
+        };
         let body = render_template(template, payload, content_type, cache)?;
         return Ok(RenderedBody {
             body,
@@ -336,6 +339,14 @@ const OPTIONAL_TEMPLATE_FIELDS: &[&str] = &[
     "new_wasm_hash",
     "effective_webhook_url",
     "effective_webhook_secret",
+    // These fields are omitted by serde when an alert does not carry the
+    // corresponding enrichment, but remain part of AlertPayload's template
+    // contract. Keep them here so one template is valid for every rule type.
+    "amount_in_stroops",
+    "amount_out_stroops",
+    "observed_count",
+    "function_args",
+    "enrichment_incomplete",
 ];
 
 /// Validates a user-defined template at load time by rendering it against a
@@ -344,8 +355,9 @@ const OPTIONAL_TEMPLATE_FIELDS: &[&str] = &[
 /// rendering fails, so misconfiguration surfaces at config load rather than at
 /// delivery time.
 pub fn validate_template(template: &str) -> Result<()> {
+    let cache = TemplateCache::new();
     for payload in synthetic_payloads() {
-        render_template(template, &payload, DEFAULT_CONTENT_TYPE, fallback_cache()).map_err(|err| {
+        render_template(template, &payload, DEFAULT_CONTENT_TYPE, &cache).map_err(|err| {
             anyhow!(
                 "template failed to render for rule type {}: {}",
                 payload.rule_type,
@@ -1160,11 +1172,20 @@ pub fn pagerduty(p: &AlertPayload, routing_key: &str) -> Value {
         "routing_key": routing_key,
         "event_action": "trigger",
         "dedup_key": p.alert_id,
+        "client": "TxWatch",
+        "client_url": p.explorer_link,
+        "links": [
+            { "href": p.explorer_link, "text": "View transaction" },
+            { "href": p.horizon_link, "text": "Horizon" },
+        ],
         "payload": {
             "summary": truncate(&headline(p), PAGERDUTY_SUMMARY_MAX),
             "source": truncate(&p.contract_id, PAGERDUTY_SOURCE_MAX),
             "severity": pagerduty_severity(p),
             "timestamp": p.timestamp_iso,
+            "component": p.label,
+            "group": p.network,
+            "class": p.rule_type,
             "custom_details": custom_details,
         },
     })
