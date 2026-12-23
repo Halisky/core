@@ -298,6 +298,8 @@ pub async fn run_with_reload(
     mut shutdown: watch::Receiver<bool>,
     mut reload: mpsc::Receiver<AppConfig>,
 ) -> Result<()> {
+    txwatch_notifier::configure_alert_log(cfg.alert_log.as_deref());
+    // `build_poll_client` applies `http_tcp_keepalive_secs` itself.
     let client = build_poll_client(&cfg)?;
     let _state_lock = acquire_state_lock(cfg.state_path())?;
     let loaded = load_start_state(&cfg);
@@ -539,6 +541,7 @@ pub async fn run_with_reload(
             "configuration reloaded"
         );
         cfg = new_cfg;
+        txwatch_notifier::configure_alert_log(cfg.alert_log.as_deref());
     }
 
     state_writer.shutdown().await;
@@ -930,7 +933,16 @@ fn build_poll_client(cfg: &AppConfig) -> Result<Client> {
     let keepalive =
         (cfg.http_tcp_keepalive_secs > 0).then(|| Duration::from_secs(cfg.http_tcp_keepalive_secs));
 
-    Client::builder()
+    let mut builder = Client::builder();
+    if let Some(proxy) = &cfg.proxy {
+        let mut configured = reqwest::Proxy::all(proxy)
+            .context("invalid configured HTTP proxy")?;
+        if let Some(no_proxy) = &cfg.no_proxy {
+            configured = configured.no_proxy(no_proxy);
+        }
+        builder = builder.proxy(configured);
+    }
+    builder
         .timeout(Duration::from_secs(15))
         .pool_max_idle_per_host(cfg.http_pool_max_idle_per_host)
         .tcp_keepalive(keepalive)
@@ -1665,6 +1677,15 @@ async fn poll_contract<S: TransactionSource + ?Sized>(
             delivery.is_ok(),
             started.elapsed().as_secs_f64(),
         );
+        #[cfg(feature = "metrics")]
+        if delivery.is_ok() {
+            for alert in chunk {
+                observe_alert_latency(&contract.label, "txwatch", alert);
+            }
+        }
+        for alert in chunk {
+            txwatch_notifier::record_alert_delivery(alert, 0, "txwatch", &delivery);
+        }
         if let Err(e) = delivery {
             error!(contract = %contract.label, alerts = chunk.len(), error = %e,
                 "batched webhook delivery failed");
@@ -1764,9 +1785,35 @@ async fn deliver_to_all(
             let _ = index;
             (destination, delivery)
         });
+    let deliveries = destinations.iter().map(|(index, destination)| async move {
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        #[cfg(feature = "metrics")]
+        let started = std::time::Instant::now();
+        let delivery = send_to_destination(client, destination, payload, shutdown_rx).await;
+        #[cfg(feature = "metrics")]
+        metrics::record_webhook_delivery(
+            &contract.label,
+            &destination.format.to_string(),
+            &index.to_string(),
+            delivery.is_ok(),
+            started.elapsed().as_secs_f64(),
+        );
+        #[cfg(not(feature = "metrics"))]
+        let _ = index;
+        (destination, delivery)
+    });
 
     let mut failures = 0;
-    for (destination, delivery) in futures::future::join_all(deliveries).await {
+    for ((index, destination), delivery) in destinations
+        .iter()
+        .zip(futures::future::join_all(deliveries).await)
+    {
+        txwatch_notifier::record_alert_delivery(
+            payload,
+            *index,
+            &destination.format.to_string(),
+            &delivery,
+        );
         if let Err(e) = delivery {
             error!(contract = %contract.label, rule = %payload.rule_triggered,
                 tx = %payload.transaction_hash, url = %destination.url,
